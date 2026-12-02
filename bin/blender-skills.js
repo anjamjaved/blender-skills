@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Installs the Blender agent skills into your AI agent's skills folder.
-//   npx @el4cteo/blender-skills [install|uninstall|list] [--agent claude|agents|codex|opencode|gemini|copilot|cursor|all]...
+//   npx @el4cteo/blender-skills [install|uninstall|list] [--agent claude|agents|codex|opencode|gemini|copilot|cursor|all|auto]...
 //                               [--project DIR] [--skills a,b]
 // Defaults: install, --agent claude --agent agents, user scope. "agents" = ~/.agents/skills, read by
-// Codex, OpenCode, Gemini CLI, GitHub Copilot and Cursor.
+// Codex, OpenCode, Gemini CLI, GitHub Copilot and Cursor. "auto" detects the agent/environment.
 "use strict";
 const fs = require("node:fs");
 const os = require("node:os");
@@ -11,7 +11,8 @@ const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
 const SKILLS = path.join(ROOT, "skills");
-const ALL = ["claude", "agents", "opencode", "gemini", "copilot", "cursor"];
+const AGENTS = require(path.join(ROOT, "agents.json"));
+const ALL = AGENTS.all;
 
 const HELP = `blender-skills: install the Blender agent skills
 
@@ -19,35 +20,58 @@ Usage:
   npx @el4cteo/blender-skills [install|uninstall|list] [options]
 
 Options:
-  --agent <name>   claude, agents, codex, opencode, gemini, copilot, cursor or all (repeatable, or a,b)
+  --agent <name>   claude, agents, codex, opencode, gemini, copilot, cursor, all or auto (repeatable, or a,b)
                    default: claude and agents ("agents" is read by Codex, OpenCode, Gemini CLI, Copilot, Cursor)
+                   auto detects OpenCode/Claude/Codex/Cursor/Gemini/Copilot from env/project dirs; falls back to agents
   --project <dir>  install into that project instead of your home folder
   --skills <a,b>   only these skills (default: all)
   -h, --help       this message
   -v, --version    the version`;
 
-function targetDir(agent, project) {
+function detectAgents(project) {
+  const root = project || process.cwd();
   const home = os.homedir();
-  const user = {
-    claude: [home, ".claude", "skills"],
-    agents: [home, ".agents", "skills"],
-    codex: [home, ".agents", "skills"],
-    opencode: [home, ".config", "opencode", "skills"],
-    gemini: [home, ".gemini", "skills"],
-    copilot: [home, ".copilot", "skills"],
-    cursor: [home, ".cursor", "skills"],
-  };
-  const proj = {
-    claude: [".claude", "skills"],
-    agents: [".agents", "skills"],
-    codex: [".agents", "skills"],
-    opencode: [".opencode", "skills"],
-    gemini: [".gemini", "skills"],
-    copilot: [".github", "skills"],
-    cursor: [".cursor", "skills"],
-  };
-  if (!user[agent]) throw new Error(`unknown agent "${agent}" (${[...ALL, "codex", "all"].join(", ")})`);
-  return project ? path.join(project, ...proj[agent]) : path.join(...user[agent]);
+  const env = process.env;
+  const has = (p) => fs.existsSync(p);
+  const agents = [];
+  const add = (name) => { if (!agents.includes(name)) agents.push(name); };
+  const xdgConfig = env.XDG_CONFIG_HOME || path.join(home, ".config");
+
+  if (
+    env.OPENCODE_SESSION_ID || env.OPENCODE || env.OPENCODE_CONFIG ||
+    has(path.join(root, ".opencode")) ||
+    has(path.join(root, "opencode.json")) || has(path.join(root, "opencode.jsonc")) ||
+    has(path.join(root, ".opencode", "opencode.json")) || has(path.join(root, ".opencode", "opencode.jsonc")) ||
+    has(path.join(xdgConfig, "opencode"))
+  ) return ["opencode"];
+
+  if (env.CLAUDECODE || env.CLAUDE_CODE || env.CLAUDE_CONFIG_DIR ||
+      has(path.join(root, ".claude")) || has(path.join(root, "CLAUDE.md")) || has(path.join(home, ".claude"))) add("claude");
+
+  if (env.CODEX_HOME || env.CODEX_SESSION_ID || env.CODEX_ENV ||
+      has(path.join(root, ".codex")) || has(path.join(home, ".codex"))) add("codex");
+
+  if (env.CURSOR_AGENT || env.CURSOR_SESSION_ID || env.CURSOR_HOME ||
+      has(path.join(root, ".cursor")) || has(path.join(home, ".cursor"))) add("cursor");
+
+  if (env.GEMINI_CLI || env.GEMINI_SESSION_ID || env.GEMINI_HOME ||
+      has(path.join(root, ".gemini")) || has(path.join(home, ".gemini"))) add("gemini");
+
+  if (env.COPILOT_HOME || env.GITHUB_COPILOT_SESSION || has(path.join(root, ".github", "skills")) || has(path.join(home, ".copilot"))) add("copilot");
+
+  if (has(path.join(root, ".agents")) || has(path.join(home, ".agents"))) add("agents");
+
+  return agents.length ? agents : ["agents"];
+}
+
+function targetDir(agent, project) {
+  const spec = AGENTS.agents[agent];
+  if (!spec) {
+    throw new Error(`unknown agent "${agent}" (${[...Object.keys(AGENTS.agents), "all", "auto"].join(", ")})`);
+  }
+  return project
+    ? path.join(project, ...spec.project.split("/"))
+    : path.join(os.homedir(), ...spec.user.split("/"));
 }
 
 function parse(argv) {
@@ -67,8 +91,8 @@ function parse(argv) {
     else if (a === "-v" || a === "--version") o.cmd = "version";
     else throw new Error(`unknown argument "${a}"`);
   }
-  if (!o.agents.length) o.agents = ["claude", "agents"];
-  if (o.agents.includes("all")) o.agents = ALL;
+  if (!o.agents.length) o.agents = [...AGENTS.default];
+  if (o.agents.includes("all")) o.agents = [...ALL];
   return o;
 }
 
@@ -89,7 +113,10 @@ function main(argv) {
   for (const s of o.skills) if (!skills.includes(s)) throw new Error(`no skill "${s}"; run  blender-skills list`);
   const chosen = o.skills.length ? skills.filter((s) => o.skills.includes(s)) : skills;
   const seen = new Set();
-  for (const agent of o.agents) {
+  const agents = o.agents.includes("auto")
+    ? [...new Set(o.agents.filter((a) => a !== "auto").concat(detectAgents(o.project)))]
+    : o.agents;
+  for (const agent of agents) {
     const dst = targetDir(agent, o.project);
     if (seen.has(dst)) continue; // codex and agents share a folder
     seen.add(dst);

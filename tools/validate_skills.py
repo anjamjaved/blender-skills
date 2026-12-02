@@ -3,10 +3,11 @@
 
 Checks: frontmatter (name/description rules, name == dir), SKILL.md <= 500 lines and
 token budget, relative links and mentioned *.py scripts resolve, scripts compile, Blender scripts expose run()
-and a Usage docstring, _bpyx copies in sync.
-Usage: python tools/validate_skills.py [--strict]   (--strict: warnings fail too)
+and a Usage docstring, _bpyx/_proto copies in sync, manifest versions and advertised skill count match.
+Usage: python3 tools/validate_skills.py [--strict]   (--strict: warnings fail too)
 """
 import ast
+import json
 import pathlib
 import re
 import sys
@@ -94,7 +95,7 @@ def check_skill(d, errs, warns):
         except SyntaxError as e:
             errs.append(f"{py.relative_to(ROOT)}: syntax error {e}")
             continue
-        if py.name == "_bpyx.py":
+        if py.name in {"_bpyx.py", "_proto.py"}:
             continue
         doc = ast.get_docstring(tree) or ""
         if "Usage" not in doc:
@@ -107,15 +108,40 @@ def check_skill(d, errs, warns):
     return n_tok
 
 
+def check_metadata(errs, skill_count):
+    """Keep manifest versions and the advertised skill count from drifting."""
+    pkg = json.loads((ROOT / "package.json").read_text("utf-8"))
+    version = pkg.get("version")
+    for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
+        path = ROOT / rel
+        if not path.exists():
+            continue
+        found = json.loads(path.read_text("utf-8")).get("version")
+        if found != version:
+            errs.append(f"{rel}: version {found!r} != package.json {version!r}")
+    for rel in ("README.md", ".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
+        path = ROOT / rel
+        if not path.exists():
+            continue
+        for n in re.findall(r"(\d+)\s+tested Blender skills", path.read_text("utf-8")):
+            if int(n) != skill_count:
+                errs.append(f"{rel}: says {n} tested Blender skills, found {skill_count}")
+
+
 def main():
     errs, warns, rows = [], [], []
     skills = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
     for d in skills:
         rows.append((d.name, check_skill(d, errs, warns)))
-    shared = (ROOT / "shared" / "_bpyx.py").read_bytes()
-    for c in (ROOT / "skills").glob("*/scripts/_bpyx.py"):
-        if c.read_bytes() != shared:
-            errs.append(f"{c.relative_to(ROOT)}: out of sync (run tools/sync_shared.py)")
+    check_metadata(errs, len(skills))
+    shared = ROOT / "shared"
+    for d in sorted((ROOT / "skills").glob("*/scripts")):
+        if not (d / "_bpyx.py").exists():
+            continue
+        for name in ("_bpyx.py", "_proto.py"):
+            copy = d / name
+            if not copy.exists() or copy.read_bytes() != (shared / name).read_bytes():
+                errs.append(f"{copy.relative_to(ROOT)}: out of sync (run tools/sync_shared.py)")
     total = sum(t or 0 for _, t in rows)
     print(f"{len(skills)} skills, SKILL.md bodies ~{total} tokens total")
     for n, t in rows:
